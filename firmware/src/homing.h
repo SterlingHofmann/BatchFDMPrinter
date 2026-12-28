@@ -12,16 +12,17 @@ struct home_cycle {
     bool high;
 };
 
+bool home_away(enum home_phase phase);
+
 /* Start zero-initialized with the NC switch closed. Call once per alarm.
  * Positive = delay in us, zero = phase complete, negative = abort cycle.
  * Caller sets DIR between phases and enforces a wall-clock deadline. */
-bool home_away(enum home_phase phase);
 int home_edge(struct home_cycle *cycle, int input, uint8_t mask,
               int (*write_steps)(uint8_t mask, bool high));
 
 struct scope_position {
     uint32_t steps[3];
-    uint8_t known;
+    uint8_t known; /* Bits 0..2 indicate valid X, Y and Z origins. */
 };
 
 struct scope_move {

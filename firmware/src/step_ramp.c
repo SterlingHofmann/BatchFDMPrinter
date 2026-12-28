@@ -39,6 +39,8 @@ int step_ramp_edge(struct step_ramp *ramp, uint8_t blocked,
                    int (*write_steps)(uint8_t mask, bool high))
 {
     if (ramp->high) {
+        /* Lower every pin raised in this slot before reporting a limit.
+         * The next alarm waits only the unused part of the slot period. */
         int ret = write_steps(ramp->high, false);
 
         if (ret < 0) {

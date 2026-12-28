@@ -2,6 +2,12 @@
 #include "geometry.h"
 #include "homing.h"
 
+#define SEEK_PERIOD_US 50000
+#define LATCH_PERIOD_US 100000
+#define CONFIRM_INTERVAL_US 10000
+#define CONFIRM_SAMPLES 3
+#define XYZ_MASK 0x07
+
 bool home_away(enum home_phase phase)
 {
     return phase == BACKOFF || phase == RELEASE;
@@ -14,6 +20,7 @@ int home_edge(struct home_cycle *cycle, int input, uint8_t mask,
         return -EINVAL;
     }
     if (cycle->high) {
+        /* Finish the pulse even if the input read failed during STEP high. */
         int ret = write_steps(mask, false);
 
         if (ret < 0) {
@@ -24,15 +31,17 @@ int home_edge(struct home_cycle *cycle, int input, uint8_t mask,
         if (input < 0) {
             return input;
         }
-        return (cycle->phase == LATCH ? 100000 : 50000) - RAMP_HIGH_US;
+        int period_us = cycle->phase == LATCH ? LATCH_PERIOD_US : SEEK_PERIOD_US;
+        return period_us - RAMP_HIGH_US;
     }
     if (input < 0) {
         return input;
     }
-    if (input == !home_away(cycle->phase)) {
-        /* Pause immediately, then require three matching samples. */
-        if (++cycle->matches < 3) {
-            return 10000;
+    /* Seek and latch wait for an open NC switch. Moving away must close it. */
+    bool expect_open = !home_away(cycle->phase);
+    if (input == expect_open) {
+        if (++cycle->matches < CONFIRM_SAMPLES) {
+            return CONFIRM_INTERVAL_US;
         }
         cycle->matches = 0;
         cycle->pulses = 0;
@@ -55,7 +64,7 @@ int home_edge(struct home_cycle *cycle, int input, uint8_t mask,
 int scope_plan(const struct scope_position *start, const uint32_t um[3],
                struct scope_move *move)
 {
-    if (start->known != 7) {
+    if (start->known != XYZ_MASK) {
         return -EACCES;
     }
     *move = (struct scope_move){.target = *start};
@@ -63,6 +72,7 @@ int scope_plan(const struct scope_position *start, const uint32_t um[3],
         if (!xyz[i].steps_per_mm || um[i] > xyz[i].travel_mm * 1000U) {
             return -ERANGE;
         }
+        /* Check travel before rounding so even a small overrun is rejected. */
         uint32_t end = ((uint64_t)um[i] * xyz[i].steps_per_mm + 500) / 1000;
         uint32_t pos = start->steps[i];
         uint32_t count = end > pos ? end - pos : pos - end;

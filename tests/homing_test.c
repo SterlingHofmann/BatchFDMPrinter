@@ -80,6 +80,7 @@ static void check_position(void)
     struct scope_move m;
     uint32_t target[] = {500, 250, 100};
 
+    /* Try every incomplete combination of X, Y and Z origins. */
     for (pos.known = 0; pos.known < 7; ++pos.known) {
         assert(scope_plan(&pos, target, &m) == -EACCES);
     }

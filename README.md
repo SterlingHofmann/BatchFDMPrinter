@@ -7,13 +7,25 @@ Senior design project to convert an Ender-3 Pro into a self-contained batch FDM 
 - [Fall technical report](docs/Autonomous_Batch_FDM_Technical_Report.pdf)
 - [Design baseline and open decisions](docs/AICONTEXT.md)
 
+## Where the code runs
+
+The ESP32-S3 runs **Zephyr RTOS 4.3.0**. The application lives in [firmware/](firmware/) and builds against a separate Zephyr workspace. Keep this repository where it is. The PC simulator and tests use GCC and Python without loading Zephyr or accessing the printer.
+
+| Starting point | Responsibility |
+| --- | --- |
+| [main.c](firmware/src/main.c) | Initializes hardware, handles the serial bench commands and schedules Timer0 callbacks. |
+| [homing.c](firmware/src/homing.c), [step_ramp.c](firmware/src/step_ramp.c) | Process manual switch transitions and bounded bench traces. |
+| [preview.c](firmware/src/preview.c), [step_line.c](firmware/src/step_line.c) | Parse G-code, plan motion time and distribute coordinated XYZE steps. |
+| [preview_shell.c](firmware/src/preview_shell.c), [tools/preview.c](tools/preview.c) | Run the same preview model from the serial console or a PC file. |
+| [tmc2209.c](firmware/src/tmc2209.c), [dashboard.c](firmware/src/dashboard.c) | Communicate with the motor drivers and serve the optional read-only Wi-Fi dashboard. |
+
 ## Simulate a G-code file
 
 From the repository root on Windows, build the host preview with GCC. Run the file checks and optionally regenerate a three-layer test slice with the installed CuraEngine 5.8.0. The last command accepts your own text G-code file.
 
 ```powershell
 New-Item -ItemType Directory -Force build | Out-Null
-gcc -std=c11 -Wall -Wextra -Werror -O2 -Ifirmware/src tools/preview.c firmware/src/preview.c firmware/src/step_line.c -o build/preview.exe
+gcc -std=c11 -Wall -Wextra -Werror -O2 -Ifirmware/src tools/preview.c firmware/src/preview.c firmware/src/step_line.c -lm -o build/preview.exe
 python tests/preview_files.py build/preview.exe --cura "C:\Program Files\UltiMaker Cura 5.8.0"
 ./build/preview.exe path/to/job.gcode
 ```
@@ -33,7 +45,22 @@ preview status
 
 The model starts in absolute millimetres. G28 sets XYZ to zero without counting homing travel. M84 invalidates homing. A move requires simulated homing and a positive feed. G90/G91 set absolute/relative mode for all axes, M82/M83 override E, and G92 E changes the E coordinate while preserving net filament. G0/G1 accept XYZEF. G21, M105, M104/M109/M140/M190 with integer S, M106 S0–255 and M107 are recognized. Heater and fan commands record requests only. Unsupported words, duplicate fields and out-of-range moves fail without changing the previous state. Use one command per line with optional semicolon comments, up to five significant decimal places after the point and 1023 bytes per host line.
 
-Provisional XYZ travel is 220 × 220 × 250 mm. STEP counts assume 80/80/400/93 steps per mm for XYZE. Each segment is limited to 65,535 pulses per channel and each preview to ten million moves. A full-height Z move can exceed the segment limit. The model estimates counts only. It omits acceleration, elapsed time, thermal response and physical clearance. A successful preview alone cannot establish print readiness.
+Provisional XYZ travel is 220 × 220 × 250 mm. STEP counts assume 80/80/400/93 steps per mm for XYZE. Each segment is limited to 65,535 pulses per channel and each preview to ten million moves. A full-height Z move can exceed the segment limit. A successful preview alone cannot establish print readiness.
+
+### Motion estimates and step traces
+
+The host reports seconds and the serial preview reports milliseconds. Each G0/G1 accelerates from rest at an assumed **500 mm/s²**, cruises if the move is long enough to reach the programmed feed, then brakes to rest. Feed is in mm/min. Simultaneous extrusion follows the XYZ path duration. A pure extrusion or retraction uses the absolute filament distance. For example, `G28` followed by `G1 X3 Y4 F600` gives 5 mm of travel in 520 ms.
+
+The Cura 5.8.0 coupon regression produces 434 moves and 213,125 slots in about 131 simulated seconds. This estimate excludes heating, homing, controller delays, axis-specific speed limits and continuous cornering. The acceleration is independent of the slower bench ramp setting in slots/s².
+
+To inspect every coordinated slot, run the following after building the PC tool.
+
+```powershell
+./build/preview.exe --trace path/to/job.gcode > build/steps.csv
+if ($LASTEXITCODE -ne 0) { throw "Preview failed. Discard the partial trace." }
+```
+
+The CSV lists the source line, move number, cumulative motion time in seconds, and signed X/Y/Z/E pulse increments (−1, 0 or 1). The summary goes to stderr during export. Timing follows commanded distance, so a sub-step move can advance time without a CSV row. A job that produces no steps fails. The trace is for offline inspection only.
 
 ## Phase 2 bench firmware
 
@@ -47,7 +74,7 @@ west build -p always -b esp32s3_devkitc/esp32s3/procpu -d "$BatchFdmRepo/build/b
 
 For an SDK installed outside the registered locations, set `ZEPHYR_SDK_INSTALL_DIR` to that SDK directory and `ZEPHYR_TOOLCHAIN_VARIANT` to `zephyr` before building.
 
-The local verification workspace is under `$env:TEMP\BatchFDMPrinter-zephyr`. Its SDK is in the `zephyr-sdk-0.17.4` subdirectory. If PowerShell cannot find user-installed commands, add the active Python environment's Scripts directory to PATH.
+The local verification workspace is under `$env:TEMP\BatchFDMPrinter-zephyr`. Its SDK is in the `zephyr-sdk-0.17.4` subdirectory. Windows can clear temporary files. For ongoing development, use a persistent workspace outside this checkout and regenerate the build directories with `-p always` when changing workspace paths. If PowerShell cannot find user-installed commands, add the active Python environment's Scripts directory to PATH.
 
 For the first flash, connect only the controller over its USB-to-UART port. Use `python -m serial.tools.list_ports` to find the COM port and substitute it in the flash command. The Zephyr runner uses `esptool` from the active Python environment's PATH.
 

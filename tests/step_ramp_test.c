@@ -42,6 +42,8 @@ static void check(unsigned int n, unsigned int rate)
             assert(low == 0);
             break;
         }
+        /* Measure from the nearer end of the n-1 intervals and verify
+         * the period is the smallest whole number of us at this speed. */
         unsigned int depth = i < n - 2 - i ? i : n - 2 - i;
         unsigned int v = 20;
 
