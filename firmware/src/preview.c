@@ -1,4 +1,5 @@
 #include "preview.h"
+#include "geometry.h"
 
 #include <ctype.h>
 #include <stddef.h>
@@ -99,15 +100,12 @@ static const char *parse(const char *p, struct command *cmd)
 
 static int64_t step_position(int axis, int64_t position)
 {
-    /* Provisional simulation geometry, independent of the bench driver straps. */
-    static const int steps_per_mm[] = {80, 80, 400, 93};
-    int64_t scaled = position * steps_per_mm[axis];
+    int64_t scaled = position * (axis == E ? 93 : xyz[axis].steps_per_mm);
     return (scaled + (scaled < 0 ? -1 : 1) * (UNITS_PER_MM / 2)) / UNITS_PER_MM;
 }
 
 static const char *move(struct preview *next, const struct command *cmd)
 {
-    static const int travel_mm[] = {220, 220, 250};
     uint16_t counts[STEP_CHANNELS] = {0};
 
     if (!cmd->present || (cmd->present & FIELD(S))) {
@@ -138,7 +136,7 @@ static const char *move(struct preview *next, const struct command *cmd)
         int64_t start = i == E ? next->filament : next->position[i];
         int64_t end = start + delta;
 
-        if (i != E && (end < 0 || end > travel_mm[i] * UNITS_PER_MM)) {
+        if (i != E && (end < 0 || end > xyz[i].travel_mm * UNITS_PER_MM)) {
             return "outside simulated XYZ travel";
         }
         int64_t steps = step_position(i, end) - step_position(i, start);
