@@ -7,6 +7,34 @@ Senior design project to convert an Ender-3 Pro into a self-contained batch FDM 
 - [Fall technical report](docs/Autonomous_Batch_FDM_Technical_Report.pdf)
 - [Design baseline and open decisions](docs/AICONTEXT.md)
 
+## Simulate a G-code file
+
+From the repository root on Windows, build the host preview with GCC. Run the file checks and optionally regenerate a three-layer test slice with the installed CuraEngine 5.8.0. The last command accepts your own text G-code file.
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+gcc -std=c11 -Wall -Wextra -Werror -O2 -Ifirmware/src tools/preview.c firmware/src/preview.c firmware/src/step_line.c -o build/preview.exe
+python tests/preview_files.py build/preview.exe --cura "C:\Program Files\UltiMaker Cura 5.8.0"
+./build/preview.exe path/to/job.gcode
+```
+
+Omit `--cura` and its path for just the file checks. The optional test uses simplified start and end commands and deletes its temporary slice. The preview reports the first rejected line, or the move count, synchronized step slots, total pulses per axis, final coordinates and heater/fan requests. It returns a failure status for empty jobs and outstanding heater requests. The [parser unit tests](tests/preview_test.c) use the same GCC command with `tests/preview_test.c` in place of `tools/preview.c` and `build/preview_test.exe` as output.
+
+Both firmware builds also accept one quoted line at a time on the serial console. This command only updates an in-memory model. Physical motor, heater and fan outputs are outside the preview.
+
+```text
+preview reset
+preview "G28"
+preview "G1 X10 Y5 Z0.2 F1200"
+preview "M83"
+preview "G1 X20 E0.5"
+preview status
+```
+
+The model starts in absolute millimetres. G28 sets XYZ to zero without counting homing travel. M84 invalidates homing. A move requires simulated homing and a positive feed. G90/G91 set absolute/relative mode for all axes, M82/M83 override E, and G92 E changes the E coordinate while preserving net filament. G0/G1 accept XYZEF. G21, M105, M104/M109/M140/M190 with integer S, M106 S0–255 and M107 are recognized. Heater and fan commands record requests only. Unsupported words, duplicate fields and out-of-range moves fail without changing the previous state. Use one command per line with optional semicolon comments, up to five significant decimal places after the point and 1023 bytes per host line.
+
+Provisional XYZ travel is 220 × 220 × 250 mm. STEP counts assume 80/80/400/93 steps per mm for XYZE. Each segment is limited to 65,535 pulses per channel and each preview to ten million moves. A full-height Z move can exceed the segment limit. The model estimates counts only. It omits acceleration, elapsed time, thermal response and physical clearance. A successful preview alone cannot establish print readiness.
+
 ## Phase 2 bench firmware
 
 Use a Zephyr v4.3.0 workspace with the Zephyr SDK ESP32-S3 toolchain and Zephyr's Python dependencies installed. See the [Zephyr getting started guide](https://docs.zephyrproject.org/latest/develop/getting_started/index.html). From a PowerShell prompt **in the Zephyr workspace**, set the path to this repository and build the app.
