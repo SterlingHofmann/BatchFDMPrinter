@@ -46,6 +46,7 @@ static const char *const thermistor_names[] = {"bed", "hotend"};
 static const struct device *const driver_uart = DEVICE_DT_GET(DT_NODELABEL(uart1));
 
 static bool motion_ready;
+static bool jog_inhibited;
 static bool axis_ready[ARRAY_SIZE(axes)];
 static bool limit_ready[ARRAY_SIZE(limits)];
 static bool adc_ready[ARRAY_SIZE(thermistors)];
@@ -54,6 +55,9 @@ K_MUTEX_DEFINE(adc_lock);
 
 int bench_read_limit(enum bench_limit input)
 {
+    if ((unsigned int)input >= ARRAY_SIZE(limits)) {
+        return -EINVAL;
+    }
     if (!atomic_get(&inputs_ready) || !limit_ready[input]) {
         return -ENODEV;
     }
@@ -62,6 +66,9 @@ int bench_read_limit(enum bench_limit input)
 
 int bench_read_adc(enum bench_thermistor input)
 {
+    if ((unsigned int)input >= ARRAY_SIZE(thermistors)) {
+        return -EINVAL;
+    }
     if (!atomic_get(&inputs_ready) || !adc_ready[input]) {
         return -ENODEV;
     }
@@ -227,8 +234,9 @@ static int cmd_uart(const struct shell *sh, size_t argc, char **argv)
         int restored = write_and_verify(address, original);
 
         if (restored < 0) {
+            jog_inhibited = true;
             (void)tmc2209_write(driver_uart, address, TMC2209_GCONF, original);
-            shell_error(sh, "Restore unverified. Power-cycle the driver before motion.");
+            shell_error(sh, "Restore unverified. Power-cycle driver and controller before jogging.");
         }
         if (changed < 0 || restored < 0) {
             shell_error(sh, "Cycle %d failed (change %d, restore %d)", cycle, changed, restored);
@@ -261,12 +269,19 @@ static int run_pulses(const struct shell *sh, size_t axis, bool jog,
         shell_error(sh, "STEP/DIR/ENN unavailable");
         return -ENODEV;
     }
+    if (jog && jog_inhibited) {
+        shell_error(sh, "Jog locked. Check wiring and power-cycle driver and controller.");
+        return -EACCES;
+    }
     if (check_limit && bench_read_limit(axis) != 0) {
         shell_error(sh, "Jog requires a verified closed %c limit switch", axis_names[axis]);
         return -EACCES;
     }
 
     int ret = gpio_pin_set_dt(&enable, 0);
+    if (ret == 0) {
+        ret = gpio_pin_set_dt(step, 0);
+    }
     if (ret == 0) {
         ret = gpio_pin_set_dt(dir, high);
     }
@@ -296,6 +311,10 @@ static int run_pulses(const struct shell *sh, size_t axis, bool jog,
     int disable_ret = gpio_pin_set_dt(&enable, 0);
     int step_ret = gpio_pin_set_dt(step, 0);
 
+    if (disable_ret < 0 || step_ret < 0) {
+        jog_inhibited = true;
+        shell_error(sh, "Output state unknown. Disconnect motor power and inspect wiring.");
+    }
     if (ret < 0 || disable_ret < 0 || step_ret < 0) {
         shell_error(sh, "Stopped after %d pulses (test %d, disable %d, step idle %d)",
                     completed, ret, disable_ret, step_ret);
