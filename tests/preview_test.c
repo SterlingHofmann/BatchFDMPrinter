@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,8 +24,62 @@ static void reject(const char *line)
     assert(memcmp(before, &state, sizeof(state)) == 0);
 }
 
+/* The 3-4-5 diagonal takes 0.5 s at 10 mm/s plus 0.02 s for ramps.
+ * The simultaneous E motion must not lengthen the path. */
+static void check_timing(void)
+{
+    accept("G28");
+    accept("G1 X3 Y4 E2 F600");
+    assert(fabs(state.motion_s - 0.52) < 1e-10);
+    assert(state.last.peak_mm_s == 10);
+    struct motion_segment segment = state.last;
+    double time = 0;
+    double previous = 0;
+    unsigned int slots = 0;
+
+    while (preview_next_slot(&segment, &time)) {
+        ++slots;
+        assert(time > previous);
+        if (slots == 1) {
+            assert(fabs(time - sqrt(2.0 * 5 / 320 / 500)) < 1e-10);
+        }
+        if (slots == 160) {
+            assert(fabs(time - 0.26) < 1e-10);
+        }
+        previous = time;
+    }
+    assert(slots == 320 && time == state.motion_s);
+    accept("G92 E0");
+    accept("G1 E-1");
+    assert(fabs(state.motion_s - 0.64) < 1e-10);
+    assert(state.last.negative == 8);
+
+    /* A short move cannot reach 100 mm/s. It peaks at 5 mm/s. */
+    accept("G1 X3.05 F6000");
+    assert(fabs(state.last.peak_mm_s - 5) < 1e-10);
+    assert(fabs(state.last.duration_s - 0.02) < 1e-10);
+    segment = state.last;
+    double times[5] = {0};
+    for (int i = 1; i <= 4; ++i) {
+        assert(preview_next_slot(&segment, &times[i]) == 1);
+    }
+    assert(fabs(times[1] + times[3] - times[4]) < 1e-10);
+    assert(times[2] - times[1] < times[1]);
+    accept("G1 X3.05");
+    assert(!state.last.duration_s && !state.last.line.slots);
+    accept("G1 F60");
+    reject("G1 X4 Y999 F600");
+    assert(fabs(state.motion_s - 0.66) < 1e-10);
+    accept("G1 X3.051");
+    assert(!state.last.line.slots && state.motion_s > 0.66);
+    accept("G1 Z163.8375 F0.00001");
+    assert(state.last.line.slots == UINT16_MAX && isfinite(state.motion_s));
+}
+
 int main(void)
 {
+    check_timing();
+    state = (struct preview){0};
     accept("; Cura comment");
     accept("  \r\n");
     reject("G0 X1 F60");
@@ -77,6 +132,7 @@ int main(void)
     state = (struct preview){0};
     accept("G28");
     accept("G91");
+    /* Repeated coordinate resets cannot erase accumulated filament steps. */
     for (int i = 0; i < 1000; ++i) {
         accept("G1 X0.001 E0.001 F60");
         accept("G92 E0");

@@ -11,6 +11,8 @@
 #define TMC2209_WRITE_FLAG 0x80
 #define TIMEOUT_MS 30
 
+/* Consume each UART byte least-significant bit first. The CRC register
+ * itself shifts left, so feedback comes from its most-significant bit. */
 static uint8_t crc8(const uint8_t *bytes, size_t count)
 {
     uint8_t crc = 0;
@@ -67,6 +69,7 @@ static int transmit(const struct device *uart, uint8_t *frame, size_t count)
         uart_poll_out(uart, frame[i]);
     }
 
+    /* The shared data line echoes TX to RX before any driver reply. */
     int ret = receive(uart, echo, count);
 
     if (ret < 0) {

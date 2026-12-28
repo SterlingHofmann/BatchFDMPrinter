@@ -14,4 +14,6 @@ Current priority is replacing the Creality V4.2.2 motherboard, getting a supervi
 
 The bench firmware has separate G-code preview and scope coordinates. The timer-driven homing exercise requires manual NC switch transitions with ENN inactive. Absolute scope targets use integer micrometres and at most 64 pulses per axis. See [homing and position checks](Phase2_Bench_Wiring.md#homing-and-position-scope-test). The shared geometry is provisional. Run `python tests/run_host.py` before hardware checks. Powered homing, calibrated movement and print execution remain outstanding.
 
+The Zephyr 4.3.0 serial preview and PC file preview share a rest-to-rest motion estimate at 500 mm/s². Host `--trace` exports timed signed XYZE steps. Cura 5.8.0 coupon baseline is 434 moves, 213,125 slots and approximately 131 simulated seconds. No physical timing or print has been verified. Resume with the bench worksheet and hardware identification before changing powered motion.
+
 The raw December order PDF contains personal and payment details. Use a redacted copy before sharing or committing the order to a shared repository.

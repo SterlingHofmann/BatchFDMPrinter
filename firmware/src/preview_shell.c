@@ -6,6 +6,7 @@
 
 static int cmd_preview(const struct shell *sh, size_t argc, char **argv)
 {
+    /* Retain a virtual job between shell commands, isolated from bench GPIO. */
     static struct preview state;
 
     if (strcmp(argv[1], "reset") == 0) {
@@ -20,6 +21,9 @@ static int cmd_preview(const struct shell *sh, size_t argc, char **argv)
 
     shell_print(sh, "Simulation: moves=%u slots=%llu homed=%d", state.moves,
                 (unsigned long long)state.slots, state.homed);
+    shell_print(sh, "Estimated motion ms: %llu (last move %llu)",
+                (unsigned long long)(state.motion_s * 1000 + 0.5),
+                (unsigned long long)(state.last.duration_s * 1000 + 0.5));
     shell_print(sh, "XYZ micrometres: %d %d %d. Net filament micrometres: %lld",
                 (int)(state.position[0] / 100), (int)(state.position[1] / 100),
                 (int)(state.position[2] / 100), (long long)(state.filament / 100));

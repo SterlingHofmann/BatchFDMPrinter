@@ -18,6 +18,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cura", type=Path, help="Cura 5.8.0 installation directory")
     args = parser.parse_args()
+    # Compile the same portable C modules as the firmware. The final binary
+    # is the command-line preview, exercised through real input files.
     with TemporaryDirectory() as directory:
         for name, sources in [
             ("step_line_test", []),
@@ -30,7 +32,7 @@ def main():
             entry = "tools/preview.c" if name == "preview" else f"tests/{name}.c"
             run("gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                 "-Ifirmware/src", entry, "firmware/src/step_line.c",
-                *(f"firmware/src/{src}.c" for src in sources), "-o", exe)
+                *(f"firmware/src/{src}.c" for src in sources), "-lm", "-o", exe)
             if name == "preview":
                 extra = ["--cura", args.cura.resolve()] if args.cura else []
                 run(sys.executable, "tests/preview_files.py", exe, *extra)

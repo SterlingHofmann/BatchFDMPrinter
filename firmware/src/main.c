@@ -1,3 +1,5 @@
+/* Serial bench diagnostics. Only explicit isolated jogs may assert ENN.
+ * Scope positions are commanded pulses, independent of G-code preview. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,6 +158,8 @@ static int cmd_sd(const struct shell *sh, size_t argc, char **argv)
     return 0;
 }
 
+/* An echoed UART frame alone cannot prove the driver accepted the write.
+ * Check the wrapping 8-bit counter and the register contents together. */
 static int write_and_verify(uint8_t address, uint32_t value)
 {
     uint32_t before, after, readback;
@@ -235,6 +239,7 @@ static int cmd_uart(const struct shell *sh, size_t argc, char **argv)
 
     for (int cycle = 1; cycle <= UART_CYCLES; ++cycle) {
         int changed = write_and_verify(address, original ^ INDEX_STEP);
+        /* Always attempt restoration, even if the first readback failed. */
         int restored = write_and_verify(address, original);
 
         if (restored < 0) {
@@ -321,6 +326,8 @@ static int arm_edge(uint32_t delay_us)
 
 static void trace_alarm(const struct device *dev, uint8_t channel, uint32_t ticks, void *data)
 {
+    /* Interrupt context. Positive results schedule the next edge in us.
+     * Completion and faults wake the shell thread for cleanup and logging. */
     if (!running) {
         return;
     }
@@ -354,6 +361,7 @@ static int run_trace(int (*edge)(void), k_timeout_t timeout)
     if (ret == 0) {
         ret = k_sem_take(&trace_done, timeout) ? -ETIMEDOUT : trace_result;
     }
+    /* Prevent a late callback from rearming the timer during teardown. */
     unsigned int key = irq_lock();
 
     running = false;
@@ -446,6 +454,7 @@ static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS]
         ret = run_trace(ramp_edge, K_SECONDS(4));
         completed = ramp.completed;
     }
+    /* Fixed-delay scope tests and isolated jogs bypass the ramp timer. */
     while (!rate && ret == 0 && line.remaining > 0) {
         if (check_limit && bench_read_limit(axis) != 0) {
             ret = -ECANCELED;
@@ -645,6 +654,8 @@ static int cmd_goto(const struct shell *sh, size_t argc, char **argv)
         if (ret < 0) {
             return ret;
         }
+        /* run_line invalidates active axes up front. Only a successful
+         * trace and cleanup can restore the planned endpoint. */
         position = move.target;
     }
     return cmd_position(sh, argc, argv);
@@ -694,6 +705,7 @@ int main(void)
                        adc_channel_setup_dt(&thermistors[i]) == 0;
     }
 
+    /* Publish setup results together. Readers still check each channel. */
     atomic_set(&inputs_ready, 1);
 #ifdef CONFIG_HTTP_SERVER
     int ret = http_server_start();

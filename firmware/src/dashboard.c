@@ -5,6 +5,8 @@
 
 #include "bench_inputs.h"
 
+/* Serve the read-only UI from flash. Poll again only after the previous
+ * request finishes, and clear stale readings when the board disconnects. */
 static const uint8_t page[] =
     "<!doctype html><html lang=en><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -21,10 +23,12 @@ static const uint8_t page[] =
     "const raw=v=>v<0?'ADC error':v;"
     "async function refresh(){try{"
     "const r=await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(3000)});"
-    "if(!r.ok)throw Error(r.status);const s=await r.json();"
-    "show('connection','Connected');show('uptime',s.uptime_s+' s');"
-    "show('limits',s.limits.map(limit).join(' / '));"
-    "show('adc',s.adc.map(raw).join(' / '));"
+    "if(!r.ok)throw Error(r.status);"
+    "const readings=await r.json();"
+    "show('connection','Connected');"
+    "show('uptime',readings.uptime_s+' s');"
+    "show('limits',readings.limits.map(limit).join(' / '));"
+    "show('adc',readings.adc.map(raw).join(' / '));"
     "}catch{show('connection','Disconnected');"
     "for(const id of ['uptime','limits','adc'])show(id,'Unavailable');"
     "}finally{setTimeout(refresh,2000);}}refresh();</script>";

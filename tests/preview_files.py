@@ -1,6 +1,8 @@
 """Exercise the host preview executable, optionally slicing the coupon with Cura 5.8."""
 
 import argparse
+import csv
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -18,7 +20,31 @@ def check(executable, path, expected, success=False):
     return output
 
 
+def check_trace(executable, path, expected_slots, expected_pulses):
+    """Reconcile every exported slot against independent job totals."""
+    result = subprocess.run([executable, "--trace", path], capture_output=True,
+                            text=True, check=True, timeout=30)
+    rows = csv.DictReader(result.stdout.splitlines())
+    previous = 0
+    pulses = [0] * 4
+    slots = 0
+    for row in rows:
+        time = float(row["time_s"])
+        steps = [int(row[axis]) for axis in "xyze"]
+        if time <= previous or max(map(abs, steps)) != 1:
+            raise AssertionError(row)
+        pulses = [count + abs(step) for count, step in zip(pulses, steps)]
+        previous = time
+        slots += 1
+    if slots != expected_slots or pulses != expected_pulses:
+        raise AssertionError((slots, pulses))
+    if f"Estimated motion: {previous:.6f} s" not in result.stderr:
+        raise AssertionError(result.stderr)
+    return previous, result.stdout.splitlines()[-1]
+
+
 def slice_coupon(cura, output):
+    """Use a minimal start and end sequence supported by the preview parser."""
     resources = cura / "share/cura/resources"
     command = [
         cura / "CuraEngine.exe", "slice",
@@ -48,8 +74,13 @@ def main():
         path = Path(directory) / "simulation.gcode"
         path.write_bytes(b"G28\r\nG1 X1 F60")
         check(executable, path, "1 moves, 80 coordinated slots", success=True)
+        path.write_text("G28\nG1 X1 F600\nG92 E0\nG1 X0 E-1\n")
+        elapsed, last = check_trace(executable, path, 173, [160, 0, 0, 93])
+        if not math.isclose(elapsed, 0.24) or last != "4,2,0.240000000,-1,0,0,-1":
+            raise AssertionError(last)
         for data, expected in [
             (b"; empty\n", "no motion"),
+            (b"G28\nG1 X0 F600", "no motion"),
             (b"G28\nG1 X1 F60\nG2 X1", "Line 3: unsupported"),
             (b"G28\nG1 X1 F60\nM104 S200", "active heater request"),
             (b"G28\nG1 X1 F60\nM140 S50", "active heater request"),
@@ -62,6 +93,7 @@ def main():
         if args.cura:
             slice_coupon(args.cura.resolve(), path)
             report = check(executable, path, "434 moves, 213125 coordinated slots", success=True)
+            check_trace(executable, path, 213125, [176909, 178474, 240, 11128])
             if "Net filament 93.65223 mm" not in report or "240 pulses" not in report:
                 raise AssertionError(report)
             print(report)
