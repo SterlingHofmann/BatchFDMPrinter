@@ -97,6 +97,19 @@ Keep the USB-only scope setup above with drivers and heaters disconnected. Conne
 
 This command does not home the printer or execute G-code. The fixed-rate scope and isolated jog commands retain their original behavior.
 
+### Homing and position scope test
+
+Keep drivers and heaters disconnected and use USB power, the analyzer and three verified NC switches. This exercise uses **manual switch presses** and records commanded STEP edges. ENN must stay high. No carriage moves. Physical direction, travel, steps per mm and switch locations still need measurement. The scope position is independent of `preview "G28"`.
+
+1. Run `bench position` after reset. Expect three unknown axes. `bench goto 500 250 100` must refuse to run. Confirm all three switches report closed with `bench limits`.
+2. Run `bench home X`. Follow each prompt in order. Press and hold X, release it, press and hold again, then release again. Respond within about two seconds of each prompt. Repeat with `bench home Y` and `bench home Z`.
+3. Capture the four phases. Seek uses DIR low, backoff high, slow latch low and final release high. Expect roughly 20 pulses/s except for the 10 pulses/s slow latch. The controller pauses stepping while checking for three matching samples spaced 10 ms apart. A mismatch resumes the phase. Each phase stops after at most 64 pulses with an independent eight-second timeout. The final confirmed release defines step zero for that axis.
+4. Check `bench position` for three zeros. Run `bench goto 500 250 100` for an absolute target of 0.500, 0.250 and 0.100 mm. Expect 40, 20 and 40 pulses with the default geometry. Repeat the same command and expect zero new pulses. Run `bench goto 0 0 0` and check reversed DIR and a return to zero.
+5. From zero, try `bench goto 900 0 0` and `bench goto 220001 0 0`. Both must fail without pulses. The first exceeds the 64-step trace limit and the second exceeds X travel. Targets are unsigned integer micrometres, rounded to the nearest absolute step after checking travel. The rate cap is 100 slots/s.
+6. Hold X open before `bench home X` to verify initial rejection. Retry with X closed and leave it untouched. Expect a stop after 64 seek pulses and an unknown X position. Repeat and hold the first press through backoff to test a stuck-open input. Release, verify with `bench limits`, and repeat the full X sequence to recover.
+
+An interrupted position trace invalidates the moving axes. Raw line, ramp or jog commands also clear the corresponding origins. Use `bench position` and repeat `bench home` for each unknown axis. Output cleanup errors clear all origins. A reset starts with all positions unknown. Save the traces and results in the [bench log](../tests/bench-log.md).
+
 ## Before any powered heater test
 
 Use the following DC branch layout as the starting point for the reviewed schematic. Final fuse values, conductor sizes, disconnect ratings and module terminals depend on the measured loads and received parts.

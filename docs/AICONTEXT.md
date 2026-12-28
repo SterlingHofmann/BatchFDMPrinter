@@ -12,4 +12,6 @@ Current priority is replacing the Creality V4.2.2 motherboard, getting a supervi
 - Phase 2 acceptance starts with S1 power rails, S2 four-address UART and S3 hardware e-stop. T2 adds measured thermistor fault cutoff and an operator reset. T1 ejection, T4 queue sequencing, T5 remote operations and T3 final BOM are system tests. The fall report records no completed hardware acceptance runs.
 - Spring sequencing in the report is bench integration through mid-January, firmware and motion refinement through February, then PCB/enclosure work and the April demonstration.
 
+The bench firmware has separate G-code preview and scope coordinates. The timer-driven homing exercise requires manual NC switch transitions with ENN inactive. Absolute scope targets use integer micrometres and at most 64 pulses per axis. See [homing and position checks](Phase2_Bench_Wiring.md#homing-and-position-scope-test). The shared geometry is provisional. Run `python tests/run_host.py` before hardware checks. Powered homing, calibrated movement and print execution remain outstanding.
+
 The raw December order PDF contains personal and payment details. Use a redacted copy before sharing or committing the order to a shared repository.
