@@ -13,6 +13,7 @@
 #include <zephyr/sys/util.h>
 
 #include "bench_inputs.h"
+#include "step_line.h"
 #include "tmc2209.h"
 
 #define BENCH_NODE DT_PATH(zephyr_user)
@@ -32,6 +33,7 @@ static const struct {
     {GPIO_DT_SPEC_GET(BENCH_NODE, e_step_gpios), GPIO_DT_SPEC_GET(BENCH_NODE, e_dir_gpios)},
 };
 static const char axis_names[] = "XYZE";
+BUILD_ASSERT(ARRAY_SIZE(axes) == STEP_CHANNELS);
 static const struct gpio_dt_spec limits[] = {
     GPIO_DT_SPEC_GET(BENCH_NODE, x_limit_gpios),
     GPIO_DT_SPEC_GET(BENCH_NODE, y_limit_gpios),
@@ -46,6 +48,7 @@ static const char *const thermistor_names[] = {"bed", "hotend"};
 static const struct device *const driver_uart = DEVICE_DT_GET(DT_NODELABEL(uart1));
 
 static bool motion_ready;
+static bool jog_inhibited;
 static bool axis_ready[ARRAY_SIZE(axes)];
 static bool limit_ready[ARRAY_SIZE(limits)];
 static bool adc_ready[ARRAY_SIZE(thermistors)];
@@ -54,6 +57,9 @@ K_MUTEX_DEFINE(adc_lock);
 
 int bench_read_limit(enum bench_limit input)
 {
+    if ((unsigned int)input >= ARRAY_SIZE(limits)) {
+        return -EINVAL;
+    }
     if (!atomic_get(&inputs_ready) || !limit_ready[input]) {
         return -ENODEV;
     }
@@ -62,6 +68,9 @@ int bench_read_limit(enum bench_limit input)
 
 int bench_read_adc(enum bench_thermistor input)
 {
+    if ((unsigned int)input >= ARRAY_SIZE(thermistors)) {
+        return -EINVAL;
+    }
     if (!atomic_get(&inputs_ready) || !adc_ready[input]) {
         return -ENODEV;
     }
@@ -227,8 +236,9 @@ static int cmd_uart(const struct shell *sh, size_t argc, char **argv)
         int restored = write_and_verify(address, original);
 
         if (restored < 0) {
+            jog_inhibited = true;
             (void)tmc2209_write(driver_uart, address, TMC2209_GCONF, original);
-            shell_error(sh, "Restore unverified. Power-cycle the driver before motion.");
+            shell_error(sh, "Restore unverified. Power-cycle driver and controller before jogging.");
         }
         if (changed < 0 || restored < 0) {
             shell_error(sh, "Cycle %d failed (change %d, restore %d)", cycle, changed, restored);
@@ -240,27 +250,57 @@ static int cmd_uart(const struct shell *sh, size_t argc, char **argv)
     return 0;
 }
 
-static int run_pulses(const struct shell *sh, size_t axis, bool jog,
-                      const char *direction, const char *steps)
+static int set_steps(uint8_t mask, bool high)
 {
-    char *end;
-    long count = strtol(steps, &end, 10);
-    bool high = strcmp(direction, "high") == 0;
-    bool check_limit = jog && axis < ARRAY_SIZE(limits);
-    const struct gpio_dt_spec *step = &axes[axis].step;
-    const struct gpio_dt_spec *dir = &axes[axis].dir;
+    int result = 0;
 
-    if ((!high && strcmp(direction, "low") != 0) ||
-        strspn(steps, "0123456789") != strlen(steps) ||
-        *end != '\0' || count < 1 || count > MAX_STEPS) {
-        shell_error(sh, "Use low/high and 1-%d steps.", MAX_STEPS);
+    for (size_t i = 0; i < ARRAY_SIZE(axes); ++i) {
+        if (mask & BIT(i)) {
+            int ret = gpio_pin_set_dt(&axes[i].step, high);
+
+            if (ret < 0) {
+                result = ret;
+                if (high) {
+                    break;
+                }
+                /* During cleanup, still lower every other active pin. */
+            }
+        }
+    }
+    return result;
+}
+
+static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS],
+                    uint8_t directions, bool jog)
+{
+    struct step_line line;
+    uint8_t active = 0;
+
+    step_line_init(&line, pulses);
+    if (line.slots == 0 || line.slots > MAX_STEPS) {
+        shell_error(sh, "Use a nonzero move with at most %d pulses per axis.", MAX_STEPS);
         return -EINVAL;
     }
-
-    if (!motion_ready || !axis_ready[axis]) {
-        shell_error(sh, "STEP/DIR/ENN unavailable");
-        return -ENODEV;
+    for (size_t i = 0; i < ARRAY_SIZE(axes); ++i) {
+        if (pulses[i] == 0) {
+            continue;
+        }
+        if (!motion_ready || !axis_ready[i]) {
+            shell_error(sh, "STEP/DIR/ENN unavailable for %c", axis_names[i]);
+            return -ENODEV;
+        }
+        active |= BIT(i);
     }
+
+    /* Motor power is permitted only for an isolated single-channel jog. */
+    if (jog && (jog_inhibited || (active & (active - 1U)) != 0)) {
+        shell_error(sh, "Jog locked. Check wiring and power-cycle driver and controller.");
+        return -EACCES;
+    }
+
+    int axis = find_lsb_set(active) - 1;
+    bool check_limit = jog && axis < ARRAY_SIZE(limits);
+
     if (check_limit && bench_read_limit(axis) != 0) {
         shell_error(sh, "Jog requires a verified closed %c limit switch", axis_names[axis]);
         return -EACCES;
@@ -268,42 +308,105 @@ static int run_pulses(const struct shell *sh, size_t axis, bool jog,
 
     int ret = gpio_pin_set_dt(&enable, 0);
     if (ret == 0) {
-        ret = gpio_pin_set_dt(dir, high);
+        ret = set_steps(active, false);
+    }
+    for (size_t i = 0; ret == 0 && i < ARRAY_SIZE(axes); ++i) {
+        if (active & BIT(i)) {
+            ret = gpio_pin_set_dt(&axes[i].dir, (directions & BIT(i)) != 0);
+        }
     }
     if (ret == 0 && jog) {
         ret = gpio_pin_set_dt(&enable, 1);
     }
     k_sleep(K_MSEC(5));
 
-    int completed = 0;
-
-    while (ret == 0 && completed < count) {
+    unsigned int completed = 0;
+    while (ret == 0 && line.remaining > 0) {
         if (check_limit && bench_read_limit(axis) != 0) {
             ret = -ECANCELED;
             break;
         }
 
-        ret = gpio_pin_set_dt(step, 1);
+        uint8_t mask = step_line_next(&line);
+
+        ret = set_steps(mask, true);
         if (ret < 0) {
             break;
         }
         k_sleep(K_MSEC(5));
-        ret = gpio_pin_set_dt(step, 0);
-        ++completed;
-        k_sleep(K_MSEC(5));
+        ret = set_steps(mask, false);
+        if (ret == 0) {
+            ++completed;
+            k_sleep(K_MSEC(5));
+        }
     }
 
     int disable_ret = gpio_pin_set_dt(&enable, 0);
-    int step_ret = gpio_pin_set_dt(step, 0);
+    int step_ret = set_steps(active, false);
 
+    if (disable_ret < 0 || step_ret < 0) {
+        jog_inhibited = true;
+        shell_error(sh, "Output state unknown. Disconnect motor power and inspect wiring.");
+    }
     if (ret < 0 || disable_ret < 0 || step_ret < 0) {
-        shell_error(sh, "Stopped after %d pulses (test %d, disable %d, step idle %d)",
+        shell_error(sh, "Stopped after %u slots (test %d, disable %d, step idle %d)",
                     completed, ret, disable_ret, step_ret);
-        return -EIO;
+        return ret < 0 ? ret : -EIO;
     }
 
-    shell_print(sh, "%d %c pulses sent, ENN inactive", completed, axis_names[axis]);
+    if (active == BIT(axis)) {
+        shell_print(sh, "%u %c pulses sent, ENN inactive", completed, axis_names[axis]);
+    } else {
+        shell_print(sh, "%u slots, X=%u Y=%u Z=%u, ENN inactive",
+                    completed, pulses[0], pulses[1], pulses[2]);
+    }
     return 0;
+}
+
+static int parse_count(const char *digits, uint16_t *count)
+{
+    if (*digits == 0 || strspn(digits, "0123456789") != strlen(digits)) {
+        return -EINVAL;
+    }
+    long value = strtol(digits, NULL, 10);
+    if (value > MAX_STEPS) {
+        return -EINVAL;
+    }
+    *count = value;
+    return 0;
+}
+
+static int cmd_line(const struct shell *sh, size_t argc, char **argv)
+{
+    uint16_t pulses[STEP_CHANNELS] = {0};
+    uint8_t directions = 0;
+
+    for (size_t i = 0; i < 3; ++i) {
+        const char *value = argv[i + 1];
+        bool negative = value[0] == '-';
+
+        if (parse_count(negative ? value + 1 : value, &pulses[i]) < 0) {
+            shell_error(sh, "Expected three signed step counts from -64 to 64.");
+            return -EINVAL;
+        }
+        if (!negative) {
+            directions |= BIT(i);
+        }
+    }
+    return run_line(sh, pulses, directions, false);
+}
+
+static int run_pulses(const struct shell *sh, size_t axis, bool jog,
+                      const char *direction, const char *steps)
+{
+    uint16_t pulses[STEP_CHANNELS] = {0};
+    bool high = strcmp(direction, "high") == 0;
+
+    if ((!high && strcmp(direction, "low") != 0) || parse_count(steps, &pulses[axis]) < 0) {
+        shell_error(sh, "Use low/high and 1-%d steps.", MAX_STEPS);
+        return -EINVAL;
+    }
+    return run_line(sh, pulses, high ? BIT(axis) : 0, jog);
 }
 
 static int cmd_x_pulses(const struct shell *sh, size_t argc, char **argv)
@@ -333,6 +436,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(bench_commands,
     SHELL_CMD_ARG(limits, NULL, "Read NC endstop wiring.", cmd_limits, 1, 0),
     SHELL_CMD_ARG(adc, NULL, "Read raw thermistor ADC counts.", cmd_adc, 1, 0),
     SHELL_CMD_ARG(sd, NULL, "Initialize SPI microSD and read one sector.", cmd_sd, 1, 0),
+    SHELL_CMD_ARG(line, NULL, "<X steps> <Y steps> <Z steps> - scope only, ENN inactive.",
+                  cmd_line, 4, 0),
     SHELL_CMD_ARG(axis, NULL, "<X|Y|Z|E> <low|high> <1-64> [ONE_DRIVER] - scope or jog.",
                   cmd_axis, 4, 1),
     SHELL_CMD_ARG(uart, NULL, "<0-3> [prepare|verify] - TMC2209 UART check.",

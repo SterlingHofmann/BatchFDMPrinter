@@ -52,6 +52,11 @@ static int transmit(const struct device *uart, uint8_t *frame, size_t count)
 {
     uint8_t echo[8];
 
+    /* At 115200 baud allow for four bit times of bus release and the
+     * twelve-bit idle interval after a framing error (datasheet 4.1).
+     */
+    k_sleep(K_USEC(200));
+
     /* Empty stale RX data after an interrupted transaction. */
     for (int i = 0; i < 128 && uart_poll_in(uart, &echo[0]) == 0; ++i) {
         /* The ESP32-S3 UART has a 128-byte RX FIFO. */

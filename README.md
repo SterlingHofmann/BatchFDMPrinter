@@ -35,6 +35,7 @@ Open a serial terminal at 115200 baud, 8N1, with flow control off. The image use
 | `bench adc` | Reports raw ADC counts for the two dividers. |
 | `bench pulse low 8` | Produces eight X STEP pulses with ENN inactive. |
 | `bench axis Y low 8` | Scopes the selected X/Y/Z/E STEP/DIR pair with ENN inactive. |
+| `bench line 16 -8 4` | Produces a coordinated XYZ trace in signed steps with ENN inactive. See the [scope procedure](docs/Phase2_Bench_Wiring.md#coordinated-xyz-scope-test). |
 | `bench axis Y low 8 ONE_DRIVER` | Jogs one isolated driver on the bench. XYZ require the selected normally closed switch. Keep E unloaded. |
 | `bench sd` | Initializes the microSD and reads sector zero. |
 | `bench uart 0` | Reads chip version, ENN state, GCONF and write counter at address 0. |
@@ -43,6 +44,18 @@ Open a serial terminal at 115200 baud, 8N1, with flow control off. The image use
 | `bench jog low 8 X_ONLY` | Enables the single wired X driver for a short jog with the NC switch closed. Follow the wiring plan before use. |
 
 The app is for supervised bench use with heaters disconnected. The wiring plan gives required connections, expected readings and the order to add hardware.
+
+### Host motion test
+
+From the repository root in PowerShell with GCC available, run the interpolation test without a board.
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+gcc -std=c11 -Wall -Wextra -Werror -O2 -Ifirmware/src tests/step_line_test.c firmware/src/step_line.c -o build/step_line_test.exe
+if ($LASTEXITCODE -eq 0) { & ./build/step_line_test.exe }
+```
+
+The test checks every XYZ pulse-count combination in the bench range, the unloaded extruder channel and a 16-bit boundary case. It verifies each step mask against the ideal linear path, including final pulse counts. GPIO timing and polarity require a physical measurement.
 
 ## Wi‑Fi bench dashboard
 
