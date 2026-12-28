@@ -76,6 +76,16 @@ Bench DC + ----------------------- driver VM via rated wiring
 
 For each run record date, firmware commit, module markings, wiring revisions, supply limits, observations and outcome.
 
+### Coordinated XYZ scope test
+
+Run this after the individual STEP/DIR checks, with the controller on USB and drivers and heaters disconnected. Connect analyzer ground to board ground. Capture STEP on GPIO4, 6 and 15 and ENN on GPIO10. If channels are available, capture DIR on GPIO5, 7 and 16.
+
+1. Run `bench line 16 -8 4`. The three arguments are signed X, Y, Z pulse counts. Positive selects DIR high and negative selects DIR low. Physical travel directions still need calibration. Zero leaves that axis idle.
+2. Check that ENN stays high. Expect X high direction, Y low and Z high. Count 16 X pulses, eight Y pulses and four Z pulses. Counting slots from one, Y rises on odd slots and Z on 2, 6, 10 and 14. GPIO writes within each slot are sequential. Expect roughly 5 ms high and 5 ms low on X, with scheduler jitter.
+3. Run `bench line -16 8 -4` and confirm the same counts with reversed directions. Try `bench line 0 0 0` and `bench line 65 1 1`. Both should report an error without emitting pulses.
+
+The scope command always keeps ENN inactive. Only the single-driver jog commands can enable a motor. If a register restore or final GPIO cleanup fails, firmware locks out jogs until controller reset. Disconnect motor power, inspect the wiring, and power-cycle both the driver and controller before retrying.
+
 ## Before any powered heater test
 
 Use the following DC branch layout as the starting point for the reviewed schematic. Final fuse values, conductor sizes, disconnect ratings and module terminals depend on the measured loads and received parts.

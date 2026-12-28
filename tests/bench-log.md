@@ -28,6 +28,7 @@ PSU and motor nameplates:
 | --- | --- | --- |
 | USB flash and reset | | COM port and prompt |
 | ENN high through reset | | Voltage and scope capture |
+| XYZ line in both directions | | 16/8/4 pulses, direction levels, ENN high and slot timing |
 | SD sector read twice | | Sector size and count |
 | TMC addresses 0–3 | | Each IFCNT before and after verification |
 | Wi-Fi from second client | | Address, uptime and live switch states. Omit credentials. |
