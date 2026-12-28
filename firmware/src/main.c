@@ -14,6 +14,7 @@
 #include <zephyr/sys/util.h>
 
 #include "bench_inputs.h"
+#include "homing.h"
 #include "step_ramp.h"
 #include "tmc2209.h"
 
@@ -275,9 +276,13 @@ static int set_steps(uint8_t mask, bool high)
  * serializes timeout cleanup with the alarm callback. */
 BUILD_ASSERT(!IS_ENABLED(CONFIG_SMP));
 static const struct device *const timer = DEVICE_DT_GET(DT_CHILD(DT_NODELABEL(timer0), counter));
-static K_SEM_DEFINE(ramp_done, 0, 1);
+static K_SEM_DEFINE(trace_done, 0, 1);
 static struct step_ramp ramp;
-static int ramp_result;
+static struct scope_position position;
+static struct home_cycle home;
+static int home_axis;
+static int (*next_edge)(void);
+static int trace_result;
 static bool running;
 
 static uint8_t blocked_axes(uint8_t active)
@@ -292,24 +297,34 @@ static uint8_t blocked_axes(uint8_t active)
     return blocked;
 }
 
-static void ramp_alarm(const struct device *dev, uint8_t channel, uint32_t ticks, void *data);
+static int ramp_edge(void)
+{
+    return step_ramp_edge(&ramp, blocked_axes(ramp.active), set_steps);
+}
+
+static int switch_edge(void)
+{
+    return home_edge(&home, bench_read_limit(home_axis), BIT(home_axis), set_steps);
+}
+
+static void trace_alarm(const struct device *dev, uint8_t channel, uint32_t ticks, void *data);
 
 static int arm_edge(uint32_t delay_us)
 {
     struct counter_alarm_cfg alarm = {
-        .callback = ramp_alarm,
+        .callback = trace_alarm,
         .ticks = counter_us_to_ticks(timer, delay_us),
     };
 
     return counter_set_channel_alarm(timer, 0, &alarm);
 }
 
-static void ramp_alarm(const struct device *dev, uint8_t channel, uint32_t ticks, void *data)
+static void trace_alarm(const struct device *dev, uint8_t channel, uint32_t ticks, void *data)
 {
     if (!running) {
         return;
     }
-    int ret = step_ramp_edge(&ramp, blocked_axes(ramp.active), set_steps);
+    int ret = next_edge();
 
     if (ret > 0) {
         ret = arm_edge(ret);
@@ -318,16 +333,17 @@ static void ramp_alarm(const struct device *dev, uint8_t channel, uint32_t ticks
         }
     }
     running = false;
-    ramp_result = ret;
-    k_sem_give(&ramp_done);
+    trace_result = ret;
+    k_sem_give(&trace_done);
 }
 
-static int run_ramp(void)
+static int run_trace(int (*edge)(void), k_timeout_t timeout)
 {
     if (!device_is_ready(timer) || !counter_get_frequency(timer)) {
         return -ENODEV;
     }
-    k_sem_reset(&ramp_done);
+    next_edge = edge;
+    k_sem_reset(&trace_done);
     int ret = counter_start(timer);
 
     if (ret < 0) {
@@ -336,8 +352,7 @@ static int run_ramp(void)
     running = true;
     ret = arm_edge(5000);
     if (ret == 0) {
-        /* Even 64 slots at 20 slots/s take less than 3.2 seconds. */
-        ret = k_sem_take(&ramp_done, K_SECONDS(4)) ? -ETIMEDOUT : ramp_result;
+        ret = k_sem_take(&trace_done, timeout) ? -ETIMEDOUT : trace_result;
     }
     unsigned int key = irq_lock();
 
@@ -347,6 +362,24 @@ static int run_ramp(void)
 
     irq_unlock(key);
     return ret < 0 ? ret : (cancel < 0 ? cancel : stop);
+}
+
+static int finish_trace(const struct shell *sh, uint8_t active, int ret, unsigned int completed)
+{
+    int disable_ret = gpio_pin_set_dt(&enable, 0);
+    int step_ret = set_steps(active, false);
+
+    if (disable_ret < 0 || step_ret < 0) {
+        jog_inhibited = true;
+        position.known = 0;
+        shell_error(sh, "Output state unknown. Disconnect motor power and inspect wiring.");
+    }
+    if (ret < 0 || disable_ret < 0 || step_ret < 0) {
+        shell_error(sh, "Stopped after %u slots (test %d, disable %d, step idle %d)",
+                    completed, ret, disable_ret, step_ret);
+        return ret < 0 ? ret : -EIO;
+    }
+    return 0;
 }
 
 static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS],
@@ -380,6 +413,8 @@ static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS]
     int axis = find_lsb_set(active) - 1;
     bool check_limit = jog && axis < ARRAY_SIZE(limits);
 
+    /* Untracked pulses or a partial trace invalidate the affected origins. */
+    position.known &= ~active;
     if (rate && (jog || step_ramp_init(&ramp, pulses, rate) < 0)) {
         return -EINVAL;
     }
@@ -408,7 +443,7 @@ static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS]
 
     unsigned int completed = 0;
     if (ret == 0 && rate) {
-        ret = run_ramp();
+        ret = run_trace(ramp_edge, K_SECONDS(4));
         completed = ramp.completed;
     }
     while (!rate && ret == 0 && line.remaining > 0) {
@@ -431,17 +466,9 @@ static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS]
         }
     }
 
-    int disable_ret = gpio_pin_set_dt(&enable, 0);
-    int step_ret = set_steps(active, false);
-
-    if (disable_ret < 0 || step_ret < 0) {
-        jog_inhibited = true;
-        shell_error(sh, "Output state unknown. Disconnect motor power and inspect wiring.");
-    }
-    if (ret < 0 || disable_ret < 0 || step_ret < 0) {
-        shell_error(sh, "Stopped after %u slots (test %d, disable %d, step idle %d)",
-                    completed, ret, disable_ret, step_ret);
-        return ret < 0 ? ret : -EIO;
+    ret = finish_trace(sh, active, ret, completed);
+    if (ret < 0) {
+        return ret;
     }
 
     if (active == BIT(axis)) {
@@ -530,7 +557,103 @@ static int cmd_axis(const struct shell *sh, size_t argc, char **argv)
     return run_pulses(sh, axis - axis_names, jog, argv[2], argv[3]);
 }
 
+static int cmd_home(const struct shell *sh, size_t argc, char **argv)
+{
+    static const char *const prompts[] = {
+        "Seek: press and hold", "Backoff: release",
+        "Slow latch: press and hold", "Final release: release"
+    };
+    const char *axis = strlen(argv[1]) == 1 ? strchr(axis_names, argv[1][0]) : NULL;
+
+    if (!axis || axis - axis_names >= ARRAY_SIZE(limits)) {
+        shell_error(sh, "Choose X, Y or Z.");
+        return -EINVAL;
+    }
+    home_axis = axis - axis_names;
+    uint8_t mask = BIT(home_axis);
+
+    position.known &= ~mask;
+    if (!motion_ready || !axis_ready[home_axis] || bench_read_limit(home_axis) != 0) {
+        shell_error(sh, "Check STEP/DIR/ENN and start with the NC switch closed.");
+        return -EACCES;
+    }
+    home = (struct home_cycle){0};
+    int ret = gpio_pin_set_dt(&enable, 0);
+
+    if (ret == 0) {
+        ret = set_steps(mask, false);
+    }
+    while (ret == 0 && home.phase < HOME_DONE) {
+        ret = gpio_pin_set_dt(&axes[home_axis].dir, home_away(home.phase));
+        if (ret == 0) {
+            shell_print(sh, "Scope %c: %s", *axis, prompts[home.phase]);
+            ret = run_trace(switch_edge, K_SECONDS(8));
+        }
+    }
+    ret = finish_trace(sh, mask, ret, home.pulses);
+    if (ret < 0) {
+        shell_error(sh, "Home failed. Check switch state and retry from closed.");
+        return ret;
+    }
+    position.steps[home_axis] = 0;
+    position.known |= mask;
+    shell_print(sh, "Scope %c zero at final release. ENN inactive.", *axis);
+    return 0;
+}
+
+static int cmd_position(const struct shell *sh, size_t argc, char **argv)
+{
+    shell_print(sh, "Scope only, absolute steps from final release:");
+    for (int i = 0; i < 3; ++i) {
+        if (position.known & BIT(i)) {
+            shell_print(sh, "%c %u", axis_names[i], position.steps[i]);
+        } else {
+            shell_print(sh, "%c unknown", axis_names[i]);
+        }
+    }
+    return 0;
+}
+
+static int cmd_goto(const struct shell *sh, size_t argc, char **argv)
+{
+    uint32_t um[3];
+    struct scope_move move;
+
+    for (int i = 0; i < 3; ++i) {
+        const char *arg = argv[i + 1];
+
+        if (!*arg || strspn(arg, "0123456789") != strlen(arg) || strlen(arg) > 8) {
+            shell_error(sh, "Use three nonnegative integer micrometre coordinates.");
+            return -EINVAL;
+        }
+        um[i] = strtoul(arg, NULL, 10);
+    }
+    int ret = scope_plan(&position, um, &move);
+
+    if (ret < 0) {
+        shell_error(sh, "Need XYZ home, in-range targets and at most 64 steps per axis.");
+        return ret;
+    }
+    uint8_t blocked = blocked_axes(position.known);
+    if (blocked) {
+        position.known &= ~blocked;
+        shell_error(sh, "Check bench limits and re-home affected axes.");
+        return -EACCES;
+    }
+    if (move.pulses[0] || move.pulses[1] || move.pulses[2]) {
+        ret = run_line(sh, move.pulses, move.directions, false, 100);
+        if (ret < 0) {
+            return ret;
+        }
+        position = move.target;
+    }
+    return cmd_position(sh, argc, argv);
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(bench_commands,
+    SHELL_CMD_ARG(home, NULL, "<X|Y|Z> - manual switch trace, ENN inactive.", cmd_home, 2, 0),
+    SHELL_CMD_ARG(position, NULL, "Scope coordinates in steps.", cmd_position, 1, 0),
+    SHELL_CMD_ARG(goto, NULL, "<X um> <Y um> <Z um> - absolute scope trace.", cmd_goto, 4, 0),
     SHELL_CMD_ARG(limits, NULL, "Read NC endstop wiring.", cmd_limits, 1, 0),
     SHELL_CMD_ARG(adc, NULL, "Read raw thermistor ADC counts.", cmd_adc, 1, 0),
     SHELL_CMD_ARG(sd, NULL, "Initialize SPI microSD and read one sector.", cmd_sd, 1, 0),

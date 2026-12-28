@@ -65,6 +65,9 @@ Open a serial terminal at 115200 baud, 8N1, with flow control off. The image use
 | `bench axis Y low 8` | Scopes the selected X/Y/Z/E STEP/DIR pair with ENN inactive. |
 | `bench line 16 -8 4` | Produces a coordinated XYZ trace in signed steps with ENN inactive. See the [scope procedure](docs/Phase2_Bench_Wiring.md#coordinated-xyz-scope-test). |
 | `bench ramp 64 -32 16 100` | Tests timer-driven acceleration and braking with ENN inactive. Requires closed switches on moving axes. See the [ramp procedure](docs/Phase2_Bench_Wiring.md#timer-driven-ramp-test). |
+| `bench home X` | Walks through two manual switch presses and releases with ENN inactive. Repeat for Y and Z. See the [homing procedure](docs/Phase2_Bench_Wiring.md#homing-and-position-scope-test). |
+| `bench position` | Shows the scope model's XYZ step coordinates or unknown axes. |
+| `bench goto 500 250 100` | Traces an absolute XYZ target in **micrometres** after all three switch tests. ENN remains inactive. |
 | `bench axis Y low 8 ONE_DRIVER` | Jogs one isolated driver on the bench. XYZ require the selected normally closed switch. Keep E unloaded. |
 | `bench sd` | Initializes the microSD and reads sector zero. |
 | `bench uart 0` | Reads chip version, ENN state, GCONF and write counter at address 0. |
@@ -74,7 +77,17 @@ Open a serial terminal at 115200 baud, 8N1, with flow control off. The image use
 
 The app is for supervised bench use with heaters disconnected. The wiring plan gives required connections, expected readings and the order to add hardware.
 
-### Host motion test
+### Host tests
+
+With Python 3 and GCC on PATH, run the complete board-independent suite from the repository root. It builds in a temporary directory. Omit `--cura` and its path to skip slicing.
+
+```powershell
+python tests/run_host.py --cura "C:\Program Files\UltiMaker Cura 5.8.0"
+```
+
+The homing tests cover all three axes, switch bounce, stuck inputs, GPIO errors, absolute step rounding and full simulated travel. Adjust the provisional XYZ steps per mm and whole-mm travel in [geometry.h](firmware/src/geometry.h) for both preview and scope builds. The regression counts assume the checked-in geometry.
+
+### Individual host motion tests
 
 From the repository root in PowerShell with GCC available, run the interpolation test without a board.
 
