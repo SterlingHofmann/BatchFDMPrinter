@@ -2,6 +2,7 @@
 #include "geometry.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -16,6 +17,9 @@ struct command {
 };
 
 #define FIELD(i) (1U << (i))
+
+/* Simulation assumption in mm/s^2. The scope ramp uses slots/s^2. */
+#define PREVIEW_ACCEL_MM_S2 500.0
 
 static void skip_spaces(const char **cursor)
 {
@@ -100,13 +104,66 @@ static const char *parse(const char *p, struct command *cmd)
 
 static int64_t step_position(int axis, int64_t position)
 {
+    /* Round endpoints, so repeated sub-step moves accumulate correctly. */
     int64_t scaled = position * (axis == E ? 93 : xyz[axis].steps_per_mm);
     return (scaled + (scaled < 0 ? -1 : 1) * (UNITS_PER_MM / 2)) / UNITS_PER_MM;
+}
+
+/* Model a straight line from rest to rest. The two ramps together need
+ * v^2/a millimetres. Shorter paths have a triangular velocity profile. */
+static void plan_segment(struct preview *next, const double delta_mm[STEP_CHANNELS])
+{
+    struct motion_segment *segment = &next->last;
+    double squared_mm = 0;
+
+    for (int i = X; i <= Z; ++i) {
+        squared_mm += delta_mm[i] * delta_mm[i];
+    }
+    /* Extrusion shares the XYZ clock. Only pure E moves use filament length. */
+    double distance = squared_mm > 0 ? sqrt(squared_mm) : fabs(delta_mm[E]);
+    if (distance == 0) {
+        return;
+    }
+    double feed = (double)next->feed / UNITS_PER_MM / 60.0;
+    double peak = sqrt(distance * PREVIEW_ACCEL_MM_S2);
+
+    if (feed < peak) {
+        peak = feed;
+    }
+    segment->distance_mm = distance;
+    segment->peak_mm_s = peak;
+    segment->duration_s = distance / peak + peak / PREVIEW_ACCEL_MM_S2;
+    next->motion_s += segment->duration_s;
+}
+
+uint8_t preview_next_slot(struct motion_segment *segment, double *elapsed_s)
+{
+    struct step_line *line = &segment->line;
+    uint8_t mask = step_line_next(line);
+
+    if (!mask) {
+        return 0;
+    }
+    /* Invert distance to time on the nearer half of the symmetric path.
+     * Use the slot index directly so interval rounding never accumulates. */
+    unsigned int slot = line->slots - line->remaining;
+    bool second_half = slot > line->remaining;
+    unsigned int nearest = second_half ? line->remaining : slot;
+    double distance = segment->distance_mm * nearest / line->slots;
+    double peak = segment->peak_mm_s;
+    double ramp_distance = peak * peak / (2 * PREVIEW_ACCEL_MM_S2);
+    double time = distance <= ramp_distance
+        ? sqrt(2 * distance / PREVIEW_ACCEL_MM_S2)
+        : peak / PREVIEW_ACCEL_MM_S2 + (distance - ramp_distance) / peak;
+
+    *elapsed_s = second_half ? segment->duration_s - time : time;
+    return mask;
 }
 
 static const char *move(struct preview *next, const struct command *cmd)
 {
     uint16_t counts[STEP_CHANNELS] = {0};
+    double delta_mm[STEP_CHANNELS] = {0};
 
     if (!cmd->present || (cmd->present & FIELD(S))) {
         return "expected XYZEF words";
@@ -127,6 +184,7 @@ static const char *move(struct preview *next, const struct command *cmd)
         return "preview move limit reached";
     }
 
+    next->last = (struct motion_segment){0};
     for (int i = X; i <= E; ++i) {
         if (!(cmd->present & FIELD(i))) {
             continue;
@@ -144,6 +202,10 @@ static const char *move(struct preview *next, const struct command *cmd)
             return "segment exceeds 65535 steps on one axis";
         }
         counts[i] = steps < 0 ? -steps : steps;
+        if (steps < 0) {
+            next->last.negative |= FIELD(i);
+        }
+        delta_mm[i] = (double)delta / UNITS_PER_MM;
         next->position[i] += delta;
         if (i == E) {
             next->filament = end;
@@ -151,9 +213,9 @@ static const char *move(struct preview *next, const struct command *cmd)
         next->pulses[i] += counts[i];
     }
 
-    struct step_line line;
-    step_line_init(&line, counts);
-    next->slots += line.slots;
+    step_line_init(&next->last.line, counts);
+    plan_segment(next, delta_mm);
+    next->slots += next->last.line.slots;
     ++next->moves;
     return NULL;
 }
@@ -243,6 +305,8 @@ const char *preview_line(struct preview *state, const char *line)
     if (error || !cmd.family) {
         return error;
     }
+    /* Commit atomically at line granularity. A rejected later axis must
+     * leave the prior position, modal feed and cumulative time intact. */
     struct preview next = *state;
     error = apply(&next, &cmd);
     if (!error) {
