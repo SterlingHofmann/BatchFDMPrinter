@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(batchfdm_bench)
 
-target_sources(app PRIVATE src/main.c src/tmc2209.c src/step_line.c)
+target_sources(app PRIVATE src/main.c src/tmc2209.c src/step_line.c
+                           src/preview.c src/preview_shell.c)
 
 if(CONFIG_HTTP_SERVER)
     target_sources(app PRIVATE src/dashboard.c)
