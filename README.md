@@ -64,6 +64,7 @@ Open a serial terminal at 115200 baud, 8N1, with flow control off. The image use
 | `bench pulse low 8` | Produces eight X STEP pulses with ENN inactive. |
 | `bench axis Y low 8` | Scopes the selected X/Y/Z/E STEP/DIR pair with ENN inactive. |
 | `bench line 16 -8 4` | Produces a coordinated XYZ trace in signed steps with ENN inactive. See the [scope procedure](docs/Phase2_Bench_Wiring.md#coordinated-xyz-scope-test). |
+| `bench ramp 64 -32 16 100` | Tests timer-driven acceleration and braking with ENN inactive. Requires closed switches on moving axes. See the [ramp procedure](docs/Phase2_Bench_Wiring.md#timer-driven-ramp-test). |
 | `bench axis Y low 8 ONE_DRIVER` | Jogs one isolated driver on the bench. XYZ require the selected normally closed switch. Keep E unloaded. |
 | `bench sd` | Initializes the microSD and reads sector zero. |
 | `bench uart 0` | Reads chip version, ENN state, GCONF and write counter at address 0. |
@@ -81,9 +82,11 @@ From the repository root in PowerShell with GCC available, run the interpolation
 New-Item -ItemType Directory -Force build | Out-Null
 gcc -std=c11 -Wall -Wextra -Werror -O2 -Ifirmware/src tests/step_line_test.c firmware/src/step_line.c -o build/step_line_test.exe
 if ($LASTEXITCODE -eq 0) { & ./build/step_line_test.exe }
+gcc -std=c11 -Wall -Wextra -Werror -O2 -Ifirmware/src tests/step_ramp_test.c firmware/src/step_ramp.c firmware/src/step_line.c -o build/step_ramp_test.exe
+if ($LASTEXITCODE -eq 0) { & ./build/step_ramp_test.exe }
 ```
 
-The test checks every XYZ pulse-count combination in the bench range, the unloaded extruder channel and a 16-bit boundary case. It verifies each step mask against the ideal linear path, including final pulse counts. GPIO timing and polarity require a physical measurement.
+The interpolation test checks every XYZ pulse-count combination in the bench range, the unloaded extruder channel and a 16-bit boundary case. The ramp test covers every length and peak rate, simulated switch interruptions, invalid moves and GPIO write failures. GPIO timing and polarity require a physical measurement.
 
 ## Wi‑Fi bench dashboard
 

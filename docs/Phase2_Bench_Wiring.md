@@ -86,6 +86,17 @@ Run this after the individual STEP/DIR checks, with the controller on USB and dr
 
 The scope command always keeps ENN inactive. Only the single-driver jog commands can enable a motor. If a register restore or final GPIO cleanup fails, firmware locks out jogs until controller reset. Disconnect motor power, inspect the wiring, and power-cycle both the driver and controller before retrying.
 
+### Timer-driven ramp test
+
+Keep the USB-only scope setup above with drivers and heaters disconnected. Connect the NC switches and confirm each reads closed at rest and open when pressed using `bench limits`. Record captures in [the bench log](../tests/bench-log.md).
+
+1. Run `bench ramp 64 -32 16 100`. Expect the same DIR levels as the first line test, 64/32/16 pulses, ENN high throughout and all STEP pins low at the end. The last argument caps the fastest axis in slots per second (20 to 160). Counts are signed steps, limited to 64 per axis.
+2. Measure X rising-edge intervals. Expect approximately 50 ms at each end, falling to 10 ms in the middle, with about 1 ms high per pulse. The planner uses a symmetric speed profile with a nominal 500 slots/s² ramp and rounds speeds down to whole slots/s. Short moves may never reach the cap. Timer0 schedules each edge relative to the previous callback, so interrupt and GPIO overhead extend intervals. Compare bench and Wi-Fi traces under dashboard traffic.
+3. Hold Y open and repeat. Expect rejection without pulses. Release Y, run `bench ramp 64 -32 16 20` and press Y during the roughly three-second trace. Expect all axes to stop together, a partial slot count and STEP low. Release and rerun to check recovery. Repeat for X and Z. A switch open or read error on any participating axis stops the trace at the next sampled edge. Brief changes between samples can go undetected.
+4. Check that rates 19 and 161 are rejected. A four-second timeout or GPIO error also ends the test. Inspect any unexpected trace or failure before proceeding.
+
+This command does not home the printer or execute G-code. The fixed-rate scope and isolated jog commands retain their original behavior.
+
 ## Before any powered heater test
 
 Use the following DC branch layout as the starting point for the reviewed schematic. Final fuse values, conductor sizes, disconnect ratings and module terminals depend on the measured loads and received parts.
