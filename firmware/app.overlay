@@ -88,3 +88,12 @@
         zephyr,resolution = <12>;
     };
 };
+
+&timer0 {
+    status = "okay";
+    prescaler = <80>;
+
+    counter {
+        status = "okay";
+    };
+};

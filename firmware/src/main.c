@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <zephyr/drivers/adc.h>
+#include <zephyr/drivers/counter.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 #ifdef CONFIG_HTTP_SERVER
@@ -13,11 +14,11 @@
 #include <zephyr/sys/util.h>
 
 #include "bench_inputs.h"
-#include "step_line.h"
+#include "step_ramp.h"
 #include "tmc2209.h"
 
 #define BENCH_NODE DT_PATH(zephyr_user)
-#define MAX_STEPS 64
+#define MAX_STEPS RAMP_MAX_STEPS
 #define INDEX_STEP BIT(5)
 #define UART_CYCLES 10
 #define UART_MULTIDROP_SENDDELAY (2U << 8)
@@ -270,8 +271,86 @@ static int set_steps(uint8_t mask, bool high)
     return result;
 }
 
+/* The serial shell owns timer0. On the single-core target irq_lock also
+ * serializes timeout cleanup with the alarm callback. */
+BUILD_ASSERT(!IS_ENABLED(CONFIG_SMP));
+static const struct device *const timer = DEVICE_DT_GET(DT_CHILD(DT_NODELABEL(timer0), counter));
+static K_SEM_DEFINE(ramp_done, 0, 1);
+static struct step_ramp ramp;
+static int ramp_result;
+static bool running;
+
+static uint8_t blocked_axes(uint8_t active)
+{
+    uint8_t blocked = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(limits); ++i) {
+        if ((active & BIT(i)) && bench_read_limit(i) != 0) {
+            blocked |= BIT(i);
+        }
+    }
+    return blocked;
+}
+
+static void ramp_alarm(const struct device *dev, uint8_t channel, uint32_t ticks, void *data);
+
+static int arm_edge(uint32_t delay_us)
+{
+    struct counter_alarm_cfg alarm = {
+        .callback = ramp_alarm,
+        .ticks = counter_us_to_ticks(timer, delay_us),
+    };
+
+    return counter_set_channel_alarm(timer, 0, &alarm);
+}
+
+static void ramp_alarm(const struct device *dev, uint8_t channel, uint32_t ticks, void *data)
+{
+    if (!running) {
+        return;
+    }
+    int ret = step_ramp_edge(&ramp, blocked_axes(ramp.active), set_steps);
+
+    if (ret > 0) {
+        ret = arm_edge(ret);
+        if (ret == 0) {
+            return;
+        }
+    }
+    running = false;
+    ramp_result = ret;
+    k_sem_give(&ramp_done);
+}
+
+static int run_ramp(void)
+{
+    if (!device_is_ready(timer) || !counter_get_frequency(timer)) {
+        return -ENODEV;
+    }
+    k_sem_reset(&ramp_done);
+    int ret = counter_start(timer);
+
+    if (ret < 0) {
+        return ret;
+    }
+    running = true;
+    ret = arm_edge(5000);
+    if (ret == 0) {
+        /* Even 64 slots at 20 slots/s take less than 3.2 seconds. */
+        ret = k_sem_take(&ramp_done, K_SECONDS(4)) ? -ETIMEDOUT : ramp_result;
+    }
+    unsigned int key = irq_lock();
+
+    running = false;
+    int cancel = counter_cancel_channel_alarm(timer, 0);
+    int stop = counter_stop(timer);
+
+    irq_unlock(key);
+    return ret < 0 ? ret : (cancel < 0 ? cancel : stop);
+}
+
 static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS],
-                    uint8_t directions, bool jog)
+                    uint8_t directions, bool jog, unsigned int rate)
 {
     struct step_line line;
     uint8_t active = 0;
@@ -301,6 +380,13 @@ static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS]
     int axis = find_lsb_set(active) - 1;
     bool check_limit = jog && axis < ARRAY_SIZE(limits);
 
+    if (rate && (jog || step_ramp_init(&ramp, pulses, rate) < 0)) {
+        return -EINVAL;
+    }
+    if (rate && blocked_axes(active)) {
+        shell_error(sh, "Ramp requires closed switches on all moving axes. Check bench limits.");
+        return -EACCES;
+    }
     if (check_limit && bench_read_limit(axis) != 0) {
         shell_error(sh, "Jog requires a verified closed %c limit switch", axis_names[axis]);
         return -EACCES;
@@ -321,7 +407,11 @@ static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS]
     k_sleep(K_MSEC(5));
 
     unsigned int completed = 0;
-    while (ret == 0 && line.remaining > 0) {
+    if (ret == 0 && rate) {
+        ret = run_ramp();
+        completed = ramp.completed;
+    }
+    while (!rate && ret == 0 && line.remaining > 0) {
         if (check_limit && bench_read_limit(axis) != 0) {
             ret = -ECANCELED;
             break;
@@ -363,13 +453,13 @@ static int run_line(const struct shell *sh, const uint16_t pulses[STEP_CHANNELS]
     return 0;
 }
 
-static int parse_count(const char *digits, uint16_t *count)
+static int parse_count(const char *digits, uint16_t maximum, uint16_t *count)
 {
     if (*digits == 0 || strspn(digits, "0123456789") != strlen(digits)) {
         return -EINVAL;
     }
     long value = strtol(digits, NULL, 10);
-    if (value > MAX_STEPS) {
+    if (value > maximum) {
         return -EINVAL;
     }
     *count = value;
@@ -380,12 +470,19 @@ static int cmd_line(const struct shell *sh, size_t argc, char **argv)
 {
     uint16_t pulses[STEP_CHANNELS] = {0};
     uint8_t directions = 0;
+    uint16_t rate = 0;
+
+    if (argc == 5 && (parse_count(argv[4], RAMP_MAX_RATE, &rate) < 0 ||
+                      rate < RAMP_MIN_RATE)) {
+        shell_error(sh, "Expected a peak rate of 20 to 160 slots/s.");
+        return -EINVAL;
+    }
 
     for (size_t i = 0; i < 3; ++i) {
         const char *value = argv[i + 1];
         bool negative = value[0] == '-';
 
-        if (parse_count(negative ? value + 1 : value, &pulses[i]) < 0) {
+        if (parse_count(negative ? value + 1 : value, MAX_STEPS, &pulses[i]) < 0) {
             shell_error(sh, "Expected three signed step counts from -64 to 64.");
             return -EINVAL;
         }
@@ -393,7 +490,7 @@ static int cmd_line(const struct shell *sh, size_t argc, char **argv)
             directions |= BIT(i);
         }
     }
-    return run_line(sh, pulses, directions, false);
+    return run_line(sh, pulses, directions, false, rate);
 }
 
 static int run_pulses(const struct shell *sh, size_t axis, bool jog,
@@ -402,11 +499,12 @@ static int run_pulses(const struct shell *sh, size_t axis, bool jog,
     uint16_t pulses[STEP_CHANNELS] = {0};
     bool high = strcmp(direction, "high") == 0;
 
-    if ((!high && strcmp(direction, "low") != 0) || parse_count(steps, &pulses[axis]) < 0) {
+    if ((!high && strcmp(direction, "low") != 0) ||
+        parse_count(steps, MAX_STEPS, &pulses[axis]) < 0) {
         shell_error(sh, "Use low/high and 1-%d steps.", MAX_STEPS);
         return -EINVAL;
     }
-    return run_line(sh, pulses, high ? BIT(axis) : 0, jog);
+    return run_line(sh, pulses, high ? BIT(axis) : 0, jog, 0);
 }
 
 static int cmd_x_pulses(const struct shell *sh, size_t argc, char **argv)
@@ -438,6 +536,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(bench_commands,
     SHELL_CMD_ARG(sd, NULL, "Initialize SPI microSD and read one sector.", cmd_sd, 1, 0),
     SHELL_CMD_ARG(line, NULL, "<X steps> <Y steps> <Z steps> - scope only, ENN inactive.",
                   cmd_line, 4, 0),
+    SHELL_CMD_ARG(ramp, NULL, "<X> <Y> <Z> <20-160 slots/s> - scope only, NC limits.",
+                  cmd_line, 5, 0),
     SHELL_CMD_ARG(axis, NULL, "<X|Y|Z|E> <low|high> <1-64> [ONE_DRIVER] - scope or jog.",
                   cmd_axis, 4, 1),
     SHELL_CMD_ARG(uart, NULL, "<0-3> [prepare|verify] - TMC2209 UART check.",
